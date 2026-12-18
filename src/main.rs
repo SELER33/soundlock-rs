@@ -3,11 +3,13 @@
 mod audio;
 mod config;
 mod icon;
+mod i18n;
 mod ui;
 
 use audio::{AudioCommand, AudioEngineHandle, AudioSnapshot, WM_APP_AUDIO_STATE};
-use config::{set_autostart, AppConfig, LimiterMode};
+use config::{set_autostart, to_wide, AppConfig, LimiterMode};
 use icon::{create_tray_icon, IconState};
+use i18n::{format_template, strings};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use ui::flyout::{FlyoutHit, FlyoutRenderer, FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP};
@@ -38,7 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
     GetMessageW, GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
+    SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    GWL_EXSTYLE,
     GWL_STYLE, HICON, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW,
     MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOW, WA_INACTIVE,
     WM_ACTIVATE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION,
@@ -120,28 +123,37 @@ impl AppState {
     }
 
     fn format_tooltip(&self, snap: &AudioSnapshot) -> String {
+        let s = strings(self.config.language);
+        let mode_label = match self.config.mode {
+            LimiterMode::Master => s.mode_master,
+            LimiterMode::PerChannel => s.mode_channel,
+            LimiterMode::PerApp => s.mode_app,
+        };
         if snap.enabled {
             if snap.is_limiting {
-                format!(
-                    "SoundLock RS - 限幅中 (-{:.1} dB) | 上限 {}% ({:.1} dB) [{}]",
-                    snap.gain_reduction_db,
-                    self.config.threshold_percent,
-                    snap.threshold_db,
-                    self.config.mode.label()
+                format_template(
+                    s.tooltip_limiting,
+                    &[
+                        &format!("{:.1}", snap.gain_reduction_db),
+                        &self.config.threshold_percent.to_string(),
+                        &format!("{:.1}", snap.threshold_db),
+                        mode_label,
+                    ],
                 )
             } else {
-                format!(
-                    "SoundLock RS - 已启用 ({}% / {:.1} dB) [{}]",
-                    self.config.threshold_percent,
-                    snap.threshold_db,
-                    self.config.mode.label()
+                format_template(
+                    s.tooltip_enabled,
+                    &[
+                        &self.config.threshold_percent.to_string(),
+                        &format!("{:.1}", snap.threshold_db),
+                        mode_label,
+                    ],
                 )
             }
         } else {
-            format!(
-                "SoundLock RS - 已暂停 ({}%) [{}]",
-                self.config.threshold_percent,
-                self.config.mode.label()
+            format_template(
+                s.tooltip_paused,
+                &[&self.config.threshold_percent.to_string(), mode_label],
             )
         }
     }
@@ -287,6 +299,7 @@ impl AppState {
             return;
         }
 
+        let settings_title = to_wide(strings(self.config.language).settings_window_title);
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let style =
@@ -294,7 +307,7 @@ impl AppState {
             let hwnd = CreateWindowExW(
                 Default::default(),
                 SETTINGS_CLASS,
-                w!("SoundLock RS - 设置"),
+                PCWSTR(settings_title.as_ptr()),
                 style,
                 0,
                 0,
@@ -402,6 +415,18 @@ impl AppState {
                 self.config.save();
                 self.invalidate_all();
             }
+            SettingsAction::SetLanguage(lang) => {
+                self.config.language = lang;
+                self.config.save();
+                if let Some(sh) = self.settings_hwnd {
+                    let title = to_wide(strings(lang).settings_window_title);
+                    unsafe {
+                        let _ = SetWindowTextW(sh, PCWSTR(title.as_ptr()));
+                    }
+                }
+                self.sync_tray();
+                self.invalidate_all();
+            }
         }
     }
 
@@ -481,7 +506,7 @@ fn main() {
             WS_POPUP,
             0,
             0,
-            264,
+            280,
             382,
             None,
             None,

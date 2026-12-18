@@ -31,14 +31,6 @@ impl LimiterMode {
             _ => LimiterMode::Master,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            LimiterMode::Master => "Master",
-            LimiterMode::PerChannel => "Per-Channel",
-            LimiterMode::PerApp => "Per-App",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,14 +56,6 @@ impl ThemeMode {
             _ => ThemeMode::System,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ThemeMode::System => "跟随系统",
-            ThemeMode::Dark => "深色",
-            ThemeMode::Light => "浅色",
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +79,7 @@ pub struct AppConfig {
     pub always_on_top: bool,
     pub hotkey_enabled: bool,
     pub theme: ThemeMode,
+    pub language: crate::i18n::Language,
 }
 
 impl Default for AppConfig {
@@ -112,6 +97,7 @@ impl Default for AppConfig {
             always_on_top: false,
             hotkey_enabled: true,
             theme: ThemeMode::System,
+            language: crate::i18n::Language::ZhCn,
         }
     }
 }
@@ -183,6 +169,7 @@ impl AppConfig {
                 "always_on_top" => cfg.always_on_top = parse_bool(v, false),
                 "hotkey_enabled" => cfg.hotkey_enabled = parse_bool(v, true),
                 "theme" => cfg.theme = ThemeMode::from_str(v),
+                "language" => cfg.language = crate::i18n::Language::from_str(v),
                 _ => {}
             }
         }
@@ -209,7 +196,8 @@ impl AppConfig {
              auto_enable={}\n\
              always_on_top={}\n\
              hotkey_enabled={}\n\
-             theme={}\n",
+             theme={}\n\
+             language={}\n",
             self.threshold_percent.min(100),
             self.mode.as_str(),
             self.device_id.as_deref().unwrap_or(""),
@@ -222,6 +210,7 @@ impl AppConfig {
             self.always_on_top,
             self.hotkey_enabled,
             self.theme.as_str(),
+            self.language.as_str(),
         );
 
         let tmp = path.with_extension("ini.tmp");

@@ -79,7 +79,7 @@ impl Default for AudioSnapshot {
         Self {
             enabled: false,
             active_device_id: None,
-            active_device_name: "无可用输出设备".to_string(),
+            active_device_name: String::new(),
             is_default_device: true,
             devices: Vec::new(),
             channel_count: 2,
@@ -1244,7 +1244,7 @@ fn push_snapshot(
         snap.sessions = sess_list;
     } else {
         snap.active_device_id = None;
-        snap.active_device_name = "无可用输出设备".to_string();
+        snap.active_device_name = String::new();
         snap.channel_count = 0;
         snap.channel_peaks.clear();
         snap.channel_holds.clear();

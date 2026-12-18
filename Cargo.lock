@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "soundlock-rs"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "windows",
  "windows-core",

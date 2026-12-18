@@ -1,5 +1,6 @@
 use crate::audio::AudioSnapshot;
 use crate::config::{AppConfig, LimiterMode};
+use crate::i18n::{format_template, strings};
 use crate::ui::{
     apply_dwm_window_style, draw_line, draw_text, fill_round_rect, make_brush, rgba,
     stroke_round_rect, D2DFactories, DipRect, ThemePalette,
@@ -19,7 +20,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-pub const FLYOUT_WIDTH_DIP: f32 = 264.0;
+pub const FLYOUT_WIDTH_DIP: f32 = 280.0;
 pub const FLYOUT_HEIGHT_DIP: f32 = 382.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,9 +71,9 @@ impl FlyoutLayout {
         let meter_area = DipRect::new(pad + 106.0, card_y + 44.0, inner_w - 118.0, 130.0);
 
         Self {
-            header_drag: DipRect::new(0.0, 0.0, w - 76.0, 44.0),
-            pin_btn: DipRect::new(w - 72.0, 10.0, 28.0, 28.0),
-            settings_btn: DipRect::new(w - 40.0, 10.0, 28.0, 28.0),
+            header_drag: DipRect::new(0.0, 0.0, w - 110.0, 44.0),
+            pin_btn: DipRect::new(w - 106.0, 10.0, 62.0, 26.0),
+            settings_btn: DipRect::new(w - 38.0, 10.0, 26.0, 26.0),
             device_pill: DipRect::new(pad, 46.0, inner_w, 26.0),
             mode_bar: DipRect::new(pad, mode_y, inner_w, mode_h),
             mode_master: DipRect::new(pad + 4.0, mode_y + 3.0, seg_w, mode_h - 6.0),
@@ -193,6 +194,7 @@ impl FlyoutRenderer {
         snap: &AudioSnapshot,
     ) {
         let palette = ThemePalette::resolve(config.theme);
+        let s = strings(config.language);
         if self.last_dark != Some(palette.dark) {
             apply_dwm_window_style(hwnd, palette.dark);
             self.last_dark = Some(palette.dark);
@@ -241,31 +243,40 @@ impl FlyoutRenderer {
                 rt,
                 &factories.fmt_title,
                 "SoundLock RS",
-                DipRect::new(34.0, 10.0, 150.0, 28.0),
+                DipRect::new(34.0, 10.0, FLYOUT_WIDTH_DIP - 146.0, 26.0),
                 palette.text_primary,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             );
 
             // Pin button
-            let pin_bg = if config.always_on_top {
-                palette.accent_soft
-            } else if hover == FlyoutHit::PinBtn {
-                palette.card_hover
+            let pin_hovered = hover == FlyoutHit::PinBtn;
+            if config.always_on_top {
+                fill_round_rect(rt, layout.pin_btn, 6.0, palette.accent_soft);
+                stroke_round_rect(rt, layout.pin_btn, 6.0, palette.accent, 1.0);
             } else {
-                rgba(0, 0.0)
-            };
-            if pin_bg.a > 0.0 {
-                fill_round_rect(rt, layout.pin_btn, 6.0, pin_bg);
+                fill_round_rect(
+                    rt,
+                    layout.pin_btn,
+                    6.0,
+                    if pin_hovered {
+                        palette.card_hover
+                    } else {
+                        palette.card
+                    },
+                );
+                stroke_round_rect(rt, layout.pin_btn, 6.0, palette.border, 0.75);
             }
             let pin_color = if config.always_on_top {
                 palette.accent
+            } else if pin_hovered {
+                palette.text_primary
             } else {
                 palette.text_secondary
             };
             draw_text(
                 rt,
-                &factories.fmt_body,
-                if config.always_on_top { "●" } else { "○" },
+                &factories.fmt_small,
+                s.pin_button,
                 layout.pin_btn,
                 pin_color,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -287,10 +298,12 @@ impl FlyoutRenderer {
             // 2. Device info pill
             fill_round_rect(rt, layout.device_pill, 6.0, palette.card);
             stroke_round_rect(rt, layout.device_pill, 6.0, palette.border, 0.75);
-            let dev_text = if snap.muted {
-                format!("[已静音] {}", snap.active_device_name)
+            let dev_text = if snap.active_device_name.is_empty() {
+                s.no_output_device.to_string()
+            } else if snap.muted {
+                format!("{} {}", s.muted_prefix, snap.active_device_name)
             } else if snap.is_default_device {
-                format!("默认 · {}", snap.active_device_name)
+                format!("{} {}", s.default_prefix, snap.active_device_name)
             } else {
                 snap.active_device_name.clone()
             };
@@ -316,14 +329,24 @@ impl FlyoutRenderer {
             fill_round_rect(rt, layout.mode_bar, 7.0, palette.card);
             stroke_round_rect(rt, layout.mode_bar, 7.0, palette.border, 0.75);
             let modes = [
-                (LimiterMode::Master, layout.mode_master, FlyoutHit::ModeMaster, "主音量"),
+                (
+                    LimiterMode::Master,
+                    layout.mode_master,
+                    FlyoutHit::ModeMaster,
+                    s.mode_master,
+                ),
                 (
                     LimiterMode::PerChannel,
                     layout.mode_channel,
                     FlyoutHit::ModeChannel,
-                    "分声道",
+                    s.mode_channel,
                 ),
-                (LimiterMode::PerApp, layout.mode_app, FlyoutHit::ModeApp, "按应用"),
+                (
+                    LimiterMode::PerApp,
+                    layout.mode_app,
+                    FlyoutHit::ModeApp,
+                    s.mode_app,
+                ),
             ];
             for (mode, rect, hit, label) in modes {
                 let active = config.mode == mode;
@@ -609,11 +632,11 @@ impl FlyoutRenderer {
             }
 
             let btn_text = if !snap.enabled {
-                "点击启用音量限制"
+                s.enable_idle
             } else if snap.is_limiting {
-                "正在限幅保护中"
+                s.enable_limiting
             } else {
-                "已启用音量限制"
+                s.enable_active
             };
             draw_text(
                 rt,
@@ -630,9 +653,9 @@ impl FlyoutRenderer {
 
             // Footer hint
             let hint = if config.hotkey_enabled {
-                "Ctrl+Alt+L 快捷开关 · 滚轮微调"
+                s.footer_hint_hotkey
             } else {
-                "滚轮微调阈值 · 右键托盘更多选项"
+                s.footer_hint_no_hotkey
             };
             draw_text(
                 rt,
@@ -645,15 +668,19 @@ impl FlyoutRenderer {
 
             // Small channel/session count badge on bottom-right of meter
             let sub_info = match config.mode {
-                LimiterMode::Master => format!("{} 声道", snap.channel_count),
+                LimiterMode::Master => {
+                    format_template(s.sub_channels, &[&snap.channel_count.to_string()])
+                }
                 LimiterMode::PerChannel => {
                     if config.stereo_link {
-                        "立体声联动".to_string()
+                        s.stereo_link.to_string()
                     } else {
-                        "独立声道".to_string()
+                        s.per_channel.to_string()
                     }
                 }
-                LimiterMode::PerApp => format!("{} 个活跃应用", snap.sessions.len()),
+                LimiterMode::PerApp => {
+                    format_template(s.active_apps, &[&snap.sessions.len().to_string()])
+                }
             };
             draw_text(
                 rt,

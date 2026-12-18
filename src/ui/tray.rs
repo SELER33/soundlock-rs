@@ -1,6 +1,7 @@
 use crate::audio::AudioSnapshot;
 use crate::config::{to_wide, AppConfig, LimiterMode};
 use crate::icon::{create_tray_icon, IconState};
+use crate::i18n::{format_template, strings};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -137,6 +138,7 @@ impl TrayIcon {
         snap: &AudioSnapshot,
     ) -> Option<TrayMenuAction> {
         unsafe {
+            let s = strings(config.language);
             let hmenu = CreatePopupMenu().ok()?;
             let hmode = CreatePopupMenu().ok()?;
             let hdev = CreatePopupMenu().ok()?;
@@ -148,14 +150,20 @@ impl TrayIcon {
 
             // Toggle Enable
             let toggle_label = if snap.enabled {
-                format!(
-                    "暂停音量限制 (当前 {}% / {:.1} dB)",
-                    config.threshold_percent, snap.threshold_db
+                format_template(
+                    s.tray_disable,
+                    &[
+                        &config.threshold_percent.to_string(),
+                        &format!("{:.1}", snap.threshold_db),
+                    ],
                 )
             } else {
-                format!(
-                    "启用音量限制 ({}% / {:.1} dB)",
-                    config.threshold_percent, snap.threshold_db
+                format_template(
+                    s.tray_enable,
+                    &[
+                        &config.threshold_percent.to_string(),
+                        &format!("{:.1}", snap.threshold_db),
+                    ],
                 )
             };
             append_str(
@@ -164,7 +172,12 @@ impl TrayIcon {
                 CMD_TOGGLE_ENABLE as usize,
                 &toggle_label,
             );
-            append_str(hmenu, MF_STRING, CMD_SHOW_FLYOUT as usize, "显示主控制面板");
+            append_str(
+                hmenu,
+                MF_STRING,
+                CMD_SHOW_FLYOUT as usize,
+                s.tray_show_panel,
+            );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
             // Mode submenu
@@ -175,21 +188,21 @@ impl TrayIcon {
                 hmode,
                 mode_flag(LimiterMode::Master),
                 CMD_MODE_MASTER as usize,
-                "主音量联动 (Master)",
+                s.tray_mode_master,
             );
             append_str(
                 hmode,
                 mode_flag(LimiterMode::PerChannel),
                 CMD_MODE_CHANNEL as usize,
-                "分声道限幅 (Per-Channel)",
+                s.tray_mode_channel,
             );
             append_str(
                 hmode,
                 mode_flag(LimiterMode::PerApp),
                 CMD_MODE_APP as usize,
-                "按应用独立限幅 (Per-App)",
+                s.tray_mode_app,
             );
-            append_str(hmenu, MF_POPUP, hmode.0 as usize, "限幅模式");
+            append_str(hmenu, MF_POPUP, hmode.0 as usize, s.tray_mode_submenu);
 
             // Device submenu
             append_str(
@@ -201,7 +214,7 @@ impl TrayIcon {
                         MF_UNCHECKED
                     },
                 CMD_DEV_DEFAULT as usize,
-                "跟随系统默认设备",
+                s.tray_device_default,
             );
             if !snap.devices.is_empty() {
                 let _ = AppendMenuW(hdev, MF_SEPARATOR, 0, PCWSTR::null());
@@ -209,7 +222,7 @@ impl TrayIcon {
             for (idx, dev) in snap.devices.iter().enumerate() {
                 let checked = config.device_id.as_deref() == Some(dev.id.as_str());
                 let label = if dev.is_default {
-                    format!("{} [默认]", dev.name)
+                    format!("{} {}", dev.name, s.tray_device_default_tag)
                 } else {
                     dev.name.clone()
                 };
@@ -220,7 +233,7 @@ impl TrayIcon {
                     &label,
                 );
             }
-            append_str(hmenu, MF_POPUP, hdev.0 as usize, "输出设备");
+            append_str(hmenu, MF_POPUP, hdev.0 as usize, s.tray_device_submenu);
 
             append_str(
                 hmenu,
@@ -231,11 +244,11 @@ impl TrayIcon {
                         MF_UNCHECKED
                     },
                 CMD_TOGGLE_TOP as usize,
-                "始终显示主面板 (置顶)",
+                s.tray_always_on_top,
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_str(hmenu, MF_STRING, CMD_OPEN_SETTINGS as usize, "高级设置...");
-            append_str(hmenu, MF_STRING, CMD_EXIT as usize, "退出 SoundLock RS");
+            append_str(hmenu, MF_STRING, CMD_OPEN_SETTINGS as usize, s.tray_settings);
+            append_str(hmenu, MF_STRING, CMD_EXIT as usize, s.tray_exit);
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);

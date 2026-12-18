@@ -1,5 +1,6 @@
 use crate::audio::AudioSnapshot;
 use crate::config::{is_autostart_enabled, AppConfig, LimiterMode, ThemeMode};
+use crate::i18n::{format_template, strings, Language};
 use crate::ui::{
     apply_dwm_window_style, draw_text, fill_round_rect, make_brush, rgba, stroke_round_rect,
     D2DFactories, DipRect, ThemePalette,
@@ -16,8 +17,8 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-pub const SETTINGS_WIDTH_DIP: f32 = 460.0;
-pub const SETTINGS_HEIGHT_DIP: f32 = 580.0;
+pub const SETTINGS_WIDTH_DIP: f32 = 490.0;
+pub const SETTINGS_HEIGHT_DIP: f32 = 620.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SettingsAction {
@@ -34,6 +35,7 @@ pub enum SettingsAction {
     ToggleAlwaysOnTop,
     ToggleHotkey,
     SetTheme(ThemeMode),
+    SetLanguage(Language),
 }
 
 struct HitItem {
@@ -144,6 +146,7 @@ impl SettingsRenderer {
         snap: &AudioSnapshot,
     ) {
         let palette = ThemePalette::resolve(config.theme);
+        let s = strings(config.language);
         if self.last_dark != Some(palette.dark) {
             apply_dwm_window_style(hwnd, palette.dark);
             self.last_dark = Some(palette.dark);
@@ -183,7 +186,7 @@ impl SettingsRenderer {
             draw_text(
                 rt,
                 &factories.fmt_title,
-                "SoundLock RS 高级设置",
+                s.settings_banner_title,
                 DipRect::new(pad, y, content_w, 24.0),
                 palette.text_primary,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -191,7 +194,7 @@ impl SettingsRenderer {
             draw_text(
                 rt,
                 &factories.fmt_small,
-                "所有修改即时生效并自动保存 · 按 Esc 关闭",
+                s.settings_banner_subtitle,
                 DipRect::new(pad, y + 22.0, content_w, 16.0),
                 palette.text_secondary,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -202,7 +205,7 @@ impl SettingsRenderer {
             draw_text(
                 rt,
                 &factories.fmt_section,
-                "输出设备",
+                s.section_output_device,
                 DipRect::new(pad, y, content_w, 20.0),
                 palette.text_primary,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -231,7 +234,7 @@ impl SettingsRenderer {
                     factories,
                     &palette,
                     r,
-                    "跟随系统默认输出设备 (推荐 · 自动适配蓝牙切换)",
+                    s.default_device_row,
                     selected,
                     is_hovered(idx),
                 );
@@ -246,7 +249,7 @@ impl SettingsRenderer {
                 let r = DipRect::new(pad + 6.0, row_y, content_w - 12.0, 30.0);
                 let selected = config.device_id.as_deref() == Some(dev.id.as_str());
                 let label = if dev.is_default {
-                    format!("{}  [当前默认]", dev.name)
+                    format!("{}  {}", dev.name, s.default_tag)
                 } else {
                     dev.name.clone()
                 };
@@ -263,7 +266,7 @@ impl SettingsRenderer {
             draw_text(
                 rt,
                 &factories.fmt_section,
-                "限幅模式",
+                s.section_limiter_mode,
                 DipRect::new(pad, y, content_w, 20.0),
                 palette.text_primary,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -272,9 +275,17 @@ impl SettingsRenderer {
 
             let pill_w = (content_w - 12.0) / 3.0;
             let modes = [
-                (LimiterMode::Master, "主音量联动", "全局一致"),
-                (LimiterMode::PerChannel, "分声道限幅", "支持多声道"),
-                (LimiterMode::PerApp, "按应用独立", "不拉主音量"),
+                (
+                    LimiterMode::Master,
+                    s.mode_master_title,
+                    s.mode_master_sub,
+                ),
+                (
+                    LimiterMode::PerChannel,
+                    s.mode_channel_title,
+                    s.mode_channel_sub,
+                ),
+                (LimiterMode::PerApp, s.mode_app_title, s.mode_app_sub),
             ];
             for (i, (m, title, sub)) in modes.into_iter().enumerate() {
                 let idx = hits.len();
@@ -350,7 +361,7 @@ impl SettingsRenderer {
                         factories,
                         &palette,
                         link_r,
-                        "立体声联动 (Stereo Link · 防止左右声像偏移)",
+                        s.stereo_link_toggle,
                         config.stereo_link,
                         is_hovered(idx),
                     );
@@ -373,11 +384,11 @@ impl SettingsRenderer {
                         );
                         let on = config.is_channel_enabled(ch);
                         let ch_name = match ch {
-                            0 => "CH 1 (L)".to_string(),
-                            1 => "CH 2 (R)".to_string(),
-                            2 => "CH 3 (C)".to_string(),
-                            3 => "CH 4 (LFE)".to_string(),
-                            n => format!("CH {}", n + 1),
+                            0 => s.ch_left.to_string(),
+                            1 => s.ch_right.to_string(),
+                            2 => s.ch_center.to_string(),
+                            3 => s.ch_lfe.to_string(),
+                            n => format_template(s.ch_n, &[&(n + 1).to_string()]),
                         };
                         fill_round_rect(
                             rt,
@@ -432,7 +443,7 @@ impl SettingsRenderer {
                     draw_text(
                         rt,
                         &factories.fmt_small,
-                        "当前活跃音频会话 (点击切换限幅 / 排除)",
+                        s.perapp_header,
                         DipRect::new(pad + 12.0, y + 8.0, content_w - 86.0, 22.0),
                         palette.text_secondary,
                         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -455,7 +466,7 @@ impl SettingsRenderer {
                     draw_text(
                         rt,
                         &factories.fmt_small,
-                        "刷新",
+                        s.refresh_btn,
                         ref_r,
                         palette.text_primary,
                         DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -469,7 +480,7 @@ impl SettingsRenderer {
                         draw_text(
                             rt,
                             &factories.fmt_small,
-                            "暂无正在播放声音的应用（播放音频后自动出现）",
+                            s.perapp_empty,
                             DipRect::new(pad + 12.0, y + 38.0, content_w - 24.0, 28.0),
                             palette.text_secondary,
                             DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -526,7 +537,11 @@ impl SettingsRenderer {
                             draw_text(
                                 rt,
                                 &factories.fmt_small,
-                                if sess.excluded { "已排除" } else { "限制中" },
+                                if sess.excluded {
+                                    s.status_excluded
+                                } else {
+                                    s.status_limited
+                                },
                                 badge,
                                 if sess.excluded {
                                     palette.text_secondary
@@ -551,7 +566,7 @@ impl SettingsRenderer {
             draw_text(
                 rt,
                 &factories.fmt_section,
-                "声学引擎参数 (4ms 高精度 dB 域限制)",
+                s.section_acoustic,
                 DipRect::new(pad, y, content_w, 20.0),
                 palette.text_primary,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -572,16 +587,16 @@ impl SettingsRenderer {
             draw_text(
                 rt,
                 &factories.fmt_small,
-                "滑动平滑窗口 (减少抽吸感)",
+                s.avg_window_header,
                 DipRect::new(pad + 12.0, y + 8.0, content_w - 24.0, 18.0),
                 palette.text_secondary,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             );
             let win_opts = [
-                (0u32, "0ms 纯瞬态"),
-                (500, "500ms 标准"),
-                (1500, "1.5s 柔和"),
-                (3000, "3.0s 经典"),
+                (0u32, s.win_0),
+                (500, s.win_500),
+                (1500, s.win_1500),
+                (3000, s.win_3000),
             ];
             let w_chip = (content_w - 24.0 - 18.0) / 4.0;
             for (i, (ms, lbl)) in win_opts.into_iter().enumerate() {
@@ -604,15 +619,15 @@ impl SettingsRenderer {
             draw_text(
                 rt,
                 &factories.fmt_small,
-                "音量恢复速度 (Release)",
+                s.release_header,
                 DipRect::new(pad + 12.0, y + 60.0, content_w - 24.0, 18.0),
                 palette.text_secondary,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             );
             let rel_opts = [
-                (48.0f32, "快速 (48 dB/s)"),
-                (24.0, "标准 (24 dB/s)"),
-                (12.0, "平缓 (12 dB/s)"),
+                (48.0f32, s.release_fast),
+                (24.0, s.release_std),
+                (12.0, s.release_smooth),
             ];
             let r_chip = (content_w - 24.0 - 12.0) / 3.0;
             for (i, (spd, lbl)) in rel_opts.into_iter().enumerate() {
@@ -636,14 +651,14 @@ impl SettingsRenderer {
             draw_text(
                 rt,
                 &factories.fmt_section,
-                "常规与外观",
+                s.section_general,
                 DipRect::new(pad, y, content_w, 20.0),
                 palette.text_primary,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             );
             y += 24.0;
 
-            let gen_h = 196.0;
+            let gen_h = 232.0;
             fill_round_rect(rt, DipRect::new(pad, y, content_w, gen_h), 10.0, palette.card);
             stroke_round_rect(
                 rt,
@@ -655,22 +670,22 @@ impl SettingsRenderer {
 
             let toggles = [
                 (
-                    "开机自动启动 (安全引用路径)",
+                    s.toggle_autostart,
                     autostart,
                     SettingsAction::ToggleAutostart,
                 ),
                 (
-                    "启动程序时自动启用音量限制",
+                    s.toggle_auto_enable,
                     config.auto_enable,
                     SettingsAction::ToggleAutoEnable,
                 ),
                 (
-                    "始终显示主面板 (置顶浮窗)",
+                    s.toggle_always_on_top,
                     config.always_on_top,
                     SettingsAction::ToggleAlwaysOnTop,
                 ),
                 (
-                    "启用全局快捷键 (Ctrl+Alt+L 一键开关)",
+                    s.toggle_hotkey,
                     config.hotkey_enabled,
                     SettingsAction::ToggleHotkey,
                 ),
@@ -692,7 +707,7 @@ impl SettingsRenderer {
             draw_text(
                 rt,
                 &factories.fmt_body,
-                "界面主题",
+                s.theme_label,
                 DipRect::new(pad + 18.0, ty + 4.0, 100.0, 26.0),
                 palette.text_primary,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -703,18 +718,52 @@ impl SettingsRenderer {
             for (i, tm) in themes.into_iter().enumerate() {
                 let idx = hits.len();
                 let r = DipRect::new(th_start_x + i as f32 * (th_w + 6.0), ty + 5.0, th_w, 24.0);
+                let theme_label = match tm {
+                    ThemeMode::System => s.theme_system,
+                    ThemeMode::Dark => s.theme_dark,
+                    ThemeMode::Light => s.theme_light,
+                };
                 draw_chip(
                     rt,
                     factories,
                     &palette,
                     r,
-                    tm.label(),
+                    theme_label,
                     config.theme == tm,
                     is_hovered(idx),
                 );
                 hits.push(HitItem {
                     rect: r,
                     action: SettingsAction::SetTheme(tm),
+                });
+            }
+
+            // Language selector row
+            ty += 38.0;
+            draw_text(
+                rt,
+                &factories.fmt_body,
+                s.language_label,
+                DipRect::new(pad + 18.0, ty + 4.0, 100.0, 26.0),
+                palette.text_primary,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            );
+            let langs = [Language::ZhCn, Language::EnUs, Language::RuRu];
+            for (i, lang) in langs.into_iter().enumerate() {
+                let idx = hits.len();
+                let r = DipRect::new(th_start_x + i as f32 * (th_w + 6.0), ty + 5.0, th_w, 24.0);
+                draw_chip(
+                    rt,
+                    factories,
+                    &palette,
+                    r,
+                    lang.native_label(),
+                    config.language == lang,
+                    is_hovered(idx),
+                );
+                hits.push(HitItem {
+                    rect: r,
+                    action: SettingsAction::SetLanguage(lang),
                 });
             }
             y += gen_h + 18.0;
