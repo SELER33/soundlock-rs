@@ -1,6 +1,6 @@
 [package]
 name = "soundlock-rs"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2021"
 license = "MIT"
 readme = "README.md"
@@ -46,5 +46,4 @@ features = [
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
 strip = true

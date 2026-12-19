@@ -9,6 +9,10 @@
 
 pub const MIN_PEAK_LINEAR: f32 = 1e-5;
 pub const FLOOR_DB: f32 = -100.0;
+/// Unified perceptual reference range so the same slider percentage maps to
+/// the exact same dB ceiling across audio devices with different hardware ranges.
+pub const REF_MIN_DB: f32 = -60.0;
+pub const REF_MAX_DB: f32 = 0.0;
 
 #[inline]
 pub fn linear_to_db(linear: f32) -> f32 {
@@ -28,28 +32,38 @@ pub fn db_to_linear(db: f32) -> f32 {
     }
 }
 
-/// Maps a perceptual slider percentage (0..=100) to dB within [min_db, max_db].
-/// Uses a smooth audio-taper curve closely matching Windows Vista+ volume scalar taper.
+/// Maps a perceptual slider percentage (0..=100) to a consistent dB ceiling
+/// using the unified [-60 dB, 0 dB] reference range, clamped to the device's
+/// supported [device_min_db, min(device_max_db, 0 dB)] bounds.
+///
+/// With `p^0.45` over [-60, 0] dB:
+/// - 100% =  0.0 dB
+/// -  70% ≈ -8.9 dB
+/// -  50% ≈ -16.1 dB
+/// -  25% ≈ -27.8 dB
+/// -   0% = device minimum dB (full attenuation floor)
 #[inline]
-pub fn percent_to_db(percent: u32, min_db: f32, max_db: f32) -> f32 {
+pub fn percent_to_db(percent: u32, device_min_db: f32, device_max_db: f32) -> f32 {
+    let ceiling_max = device_max_db.min(REF_MAX_DB);
+    let floor_min = device_min_db.min(ceiling_max);
     let p = (percent.min(100) as f32) / 100.0;
     if p <= 0.0 {
-        return min_db;
+        return floor_min;
     }
     if p >= 1.0 {
-        return max_db;
+        return ceiling_max;
     }
-    // Windows audio taper: logarithmic-ish perceptual curve (~ -18 dB at 50%, -36 dB at 25%)
-    let range = (max_db - min_db).max(1.0);
     let curved = p.powf(0.45);
-    (min_db + curved * range).clamp(min_db, max_db)
+    let ref_db = REF_MIN_DB + curved * (REF_MAX_DB - REF_MIN_DB);
+    ref_db.clamp(floor_min, ceiling_max)
 }
 
-/// Inverse mapping from dB to perceptual slider percentage 0.0..=1.0 for meter rendering.
+/// Inverse mapping from dB to perceptual slider position 0.0..=1.0 for meter rendering,
+/// aligned 1:1 with `percent_to_db` over the unified [-60 dB, 0 dB] reference range.
 #[inline]
-pub fn db_to_meter_pos(db: f32, min_db: f32, max_db: f32) -> f32 {
-    let range = (max_db - min_db).max(1.0);
-    let norm = ((db - min_db) / range).clamp(0.0, 1.0);
+pub fn db_to_meter_pos(db: f32, _device_min_db: f32, _device_max_db: f32) -> f32 {
+    let range = REF_MAX_DB - REF_MIN_DB;
+    let norm = ((db - REF_MIN_DB) / range).clamp(0.0, 1.0);
     norm.powf(1.0 / 0.45).clamp(0.0, 1.0)
 }
 
@@ -301,5 +315,29 @@ mod tests {
         // Full-scale peak with base_vol=1.0, endpoint 0 dB, threshold -6.02 dB (~0.5 linear)
         let target = process_session_limiter(&mut lim, 1.0, 1.0, 1.0, 0.0, -6.0206, 24.0, 0.004, false);
         assert!((target - 0.5).abs() < 0.01, "Expected ~0.5, got {target}");
+    }
+
+    #[test]
+    fn test_cross_device_threshold_consistency() {
+        // 70% must produce identical dB ceiling across devices with -65..0, -96..0, and -96..+6 ranges
+        let db_a = percent_to_db(70, -65.25, 0.0);
+        let db_b = percent_to_db(70, -96.0, 0.0);
+        let db_c = percent_to_db(70, -96.0, 6.0);
+        assert!((db_a - db_b).abs() < 1e-5);
+        assert!((db_a - db_c).abs() < 1e-5);
+        assert!((db_a - (-8.90)).abs() < 0.1, "70% should be ~-8.9 dB, got {db_a}");
+
+        // 100% must never exceed 0 dB even on positive-gain hardware endpoints
+        assert_eq!(percent_to_db(100, -96.0, 6.0), 0.0);
+
+        // Meter position aligns 1:1 with threshold slider
+        for pct in [10u32, 25, 50, 70, 90, 100] {
+            let db = percent_to_db(pct, -65.25, 0.0);
+            let pos = db_to_meter_pos(db, -65.25, 0.0);
+            assert!(
+                (pos - pct as f32 / 100.0).abs() < 1e-3,
+                "pct={pct}, db={db}, pos={pos}"
+            );
+        }
     }
 }

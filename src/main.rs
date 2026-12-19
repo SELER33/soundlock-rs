@@ -33,8 +33,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN,
-    VK_ESCAPE, VK_SHIFT, VK_SPACE, VK_UP,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_DOWN, VK_ESCAPE, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
@@ -172,7 +172,9 @@ impl AppState {
                 let _ = RegisterHotKey(
                     self.flyout_hwnd,
                     HOTKEY_TOGGLE_ID,
-                    HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
+                    HOT_KEY_MODIFIERS(
+                        MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0,
+                    ),
                     b'L' as u32,
                 );
             }
@@ -466,7 +468,15 @@ fn main() {
     }
 
     let config = AppConfig::load();
-    let factories = D2DFactories::new().expect("Failed to initialize Direct2D / DirectWrite");
+    let Ok(factories) = D2DFactories::new() else {
+        unsafe {
+            if let Ok(h) = mutex {
+                let _ = CloseHandle(h);
+            }
+            CoUninitialize();
+        }
+        return;
+    };
     let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let app_icon = create_tray_icon(IconState::Enabled, 32);
 
@@ -498,7 +508,7 @@ fn main() {
         RegisterClassExW(&settings_cls);
     }
 
-    let flyout_hwnd = unsafe {
+    let flyout_hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             FLYOUT_CLASS,
@@ -513,7 +523,20 @@ fn main() {
             hinst,
             None,
         )
-        .expect("Failed to create flyout window")
+    } {
+        Ok(hwnd) => hwnd,
+        Err(_) => {
+            unsafe {
+                if !app_icon.is_invalid() {
+                    let _ = DestroyIcon(app_icon);
+                }
+                if let Ok(h) = mutex {
+                    let _ = CloseHandle(h);
+                }
+                CoUninitialize();
+            }
+            return;
+        }
     };
 
     let dpi = unsafe { GetDpiForWindow(flyout_hwnd).max(96) };
@@ -536,7 +559,20 @@ fn main() {
 
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let tray = TrayIcon::new(flyout_hwnd);
-    let audio = AudioEngineHandle::start(config.clone(), flyout_hwnd);
+    let Ok(audio) = AudioEngineHandle::start(config.clone(), flyout_hwnd) else {
+        drop(tray);
+        unsafe {
+            let _ = DestroyWindow(flyout_hwnd);
+            if !app_icon.is_invalid() {
+                let _ = DestroyIcon(app_icon);
+            }
+            if let Ok(h) = mutex {
+                let _ = CloseHandle(h);
+            }
+            CoUninitialize();
+        }
+        return;
+    };
 
     let show_on_start = config.always_on_top;
 
@@ -869,8 +905,21 @@ unsafe extern "system" fn flyout_wndproc(
             LRESULT(0)
         }
 
-        WM_CLOSE | WM_ENDSESSION => {
+        WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+
+        WM_ENDSESSION => {
+            // wParam == 0 means logoff/shutdown was cancelled; do not exit!
+            if wparam.0 != 0 {
+                // Synchronously save config and restore audio volumes BEFORE returning,
+                // because Windows may terminate the process immediately after WM_ENDSESSION.
+                with_app(|app| {
+                    app.config.save();
+                    app.audio.shutdown();
+                });
+            }
             LRESULT(0)
         }
 

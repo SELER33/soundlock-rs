@@ -95,7 +95,7 @@ impl Default for AppConfig {
             release_db_per_sec: 24.0,
             auto_enable: true,
             always_on_top: false,
-            hotkey_enabled: true,
+            hotkey_enabled: false,
             theme: ThemeMode::System,
             language: crate::i18n::Language::ZhCn,
         }
@@ -378,5 +378,143 @@ pub fn is_system_dark_mode() -> bool {
         } else {
             true
         }
+    }
+}
+
+/// Persistent recovery snapshot written only at the boundary when endpoint volume
+/// starts being attenuated, and cleared as soon as volume returns to baseline or on
+/// clean exit. If the process is killed via Task Manager or power is lost mid-limiting,
+/// the next startup detects this file and restores the original baseline volume before
+/// capturing baselines (avoiding adopting the attenuated level as the new baseline).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestoreState {
+    pub device_id: String,
+    pub mode: LimiterMode,
+    pub base_master_db: f32,
+    pub base_channel_dbs: Vec<f32>,
+}
+
+impl RestoreState {
+    pub fn state_path() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("SoundLockRS").join("restore.state")
+    }
+
+    pub fn serialize(&self) -> String {
+        let chs: Vec<String> = self
+            .base_channel_dbs
+            .iter()
+            .map(|v| format!("{:.3}", v))
+            .collect();
+        format!(
+            "device_id={}\nmode={}\nbase_master_db={:.3}\nbase_channel_dbs={}\n",
+            self.device_id,
+            self.mode.as_str(),
+            self.base_master_db,
+            chs.join(","),
+        )
+    }
+
+    pub fn parse(content: &str) -> Option<Self> {
+        let mut device_id: Option<String> = None;
+        let mut mode: Option<LimiterMode> = None;
+        let mut base_master_db: Option<f32> = None;
+        let mut base_channel_dbs: Vec<f32> = Vec::new();
+
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match k.trim() {
+                "device_id" => {
+                    let s = v.trim();
+                    if !s.is_empty() {
+                        device_id = Some(s.to_string());
+                    }
+                }
+                "mode" => mode = Some(LimiterMode::from_str(v)),
+                "base_master_db" => {
+                    if let Ok(db) = v.trim().parse::<f32>() {
+                        if db.is_finite() {
+                            base_master_db = Some(db);
+                        }
+                    }
+                }
+                "base_channel_dbs" => {
+                    base_channel_dbs = v
+                        .split(',')
+                        .filter_map(|s| s.trim().parse::<f32>().ok())
+                        .filter(|db| db.is_finite())
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+
+        Some(Self {
+            device_id: device_id?,
+            mode: mode.unwrap_or(LimiterMode::Master),
+            base_master_db: base_master_db?,
+            base_channel_dbs,
+        })
+    }
+
+    pub fn load() -> Option<Self> {
+        let content = fs::read_to_string(Self::state_path()).ok()?;
+        Self::parse(&content)
+    }
+
+    pub fn save(&self) {
+        let path = Self::state_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("state.tmp");
+        if fs::write(&tmp, self.serialize()).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&path);
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub fn clear() {
+        let _ = fs::remove_file(Self::state_path());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_restore_state_roundtrip() {
+        let orig = RestoreState {
+            device_id: "{0.0.0.00000000}.{12345678-abcd-ef01-2345-6789abcdef01}".to_string(),
+            mode: LimiterMode::PerChannel,
+            base_master_db: -4.25,
+            base_channel_dbs: vec![-4.25, -5.5],
+        };
+        let raw = orig.serialize();
+        let parsed = RestoreState::parse(&raw).expect("valid restore state");
+        assert_eq!(parsed.device_id, orig.device_id);
+        assert_eq!(parsed.mode, orig.mode);
+        assert!((parsed.base_master_db - orig.base_master_db).abs() < 1e-3);
+        assert_eq!(parsed.base_channel_dbs.len(), 2);
+        assert!((parsed.base_channel_dbs[0] - (-4.25)).abs() < 1e-3);
+        assert!((parsed.base_channel_dbs[1] - (-5.5)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_restore_state_rejects_incomplete() {
+        assert!(RestoreState::parse("").is_none());
+        assert!(RestoreState::parse("device_id=abc\n").is_none());
+        assert!(RestoreState::parse("base_master_db=-3.0\n").is_none());
     }
 }

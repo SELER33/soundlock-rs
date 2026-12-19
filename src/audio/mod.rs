@@ -1,15 +1,15 @@
 pub mod limiter;
 
-use crate::config::{AppConfig, LimiterMode};
+use crate::config::{AppConfig, LimiterMode, RestoreState};
 use limiter::{db_to_meter_pos, linear_to_db, percent_to_db, process_session_limiter, ChannelLimiter};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::core::{implement, Interface, GUID, PCWSTR, PWSTR};
+use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, S_OK, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
     IAudioMeterInformation,
@@ -28,8 +28,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{
     CreateEventW, CreateWaitableTimerExW, GetCurrentThread, OpenProcess,
     QueryFullProcessImageNameW, SetEvent, SetThreadPriority, SetWaitableTimer,
-    WaitForMultipleObjects, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS,
+    WaitForMultipleObjects, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_ABOVE_NORMAL,
+    TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -128,9 +129,12 @@ pub struct AudioEngineHandle {
 }
 
 impl AudioEngineHandle {
-    pub fn start(initial_config: AppConfig, ui_hwnd: HWND) -> Self {
+    pub fn start(initial_config: AppConfig, ui_hwnd: HWND) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
-        let wake_handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()).unwrap() };
+        let wake_handle = unsafe {
+            CreateEventW(None, false, false, PCWSTR::null())
+                .map_err(|e| format!("CreateEventW failed: {e}"))?
+        };
         let wake_event = Arc::new(SendHandle(wake_handle));
         let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
         let enabled_flag = Arc::new(AtomicBool::new(initial_config.auto_enable));
@@ -152,15 +156,20 @@ impl AudioEngineHandle {
                     HWND(hwnd_raw as *mut _),
                 );
             })
-            .expect("failed to spawn audio thread");
+            .map_err(|e| {
+                unsafe {
+                    let _ = CloseHandle(wake_handle);
+                }
+                format!("Failed to spawn audio thread: {e}")
+            })?;
 
-        Self {
+        Ok(Self {
             tx,
             wake_event,
             snapshot,
             enabled_flag,
             join: Some(join),
-        }
+        })
     }
 
     pub fn send(&self, cmd: AudioCommand) {
@@ -177,13 +186,15 @@ impl AudioEngineHandle {
         self.enabled_flag.load(Ordering::Relaxed)
     }
 
+    /// Idempotent shutdown: sends Shutdown, joins audio thread so all volumes are
+    /// guaranteed restored, and closes the wake handle exactly once.
     pub fn shutdown(&mut self) {
-        self.send(AudioCommand::Shutdown);
         if let Some(j) = self.join.take() {
+            self.send(AudioCommand::Shutdown);
             let _ = j.join();
-        }
-        unsafe {
-            let _ = CloseHandle(self.wake_event.0);
+            unsafe {
+                let _ = CloseHandle(self.wake_event.0);
+            }
         }
     }
 }
@@ -293,6 +304,9 @@ struct TrackedSession {
 struct ActiveEndpoint {
     id: String,
     name: String,
+    app_guid: GUID,
+    callbacks_released: bool,
+    restore_state_dirty: bool,
     endpoint_vol: IAudioEndpointVolume,
     meter: IAudioMeterInformation,
     session_mgr: Option<IAudioSessionManager2>,
@@ -311,12 +325,23 @@ struct ActiveEndpoint {
     last_session_scan: Instant,
 }
 
+impl Drop for ActiveEndpoint {
+    fn drop(&mut self) {
+        let guid = self.app_guid;
+        self.restore_volumes(&guid);
+        self.release_callbacks();
+    }
+}
+
 impl ActiveEndpoint {
-    fn release_callbacks(&self) {
-        unsafe {
-            let _ = self
-                .endpoint_vol
-                .UnregisterControlChangeNotify(&self.vol_cb);
+    fn release_callbacks(&mut self) {
+        if !self.callbacks_released {
+            self.callbacks_released = true;
+            unsafe {
+                let _ = self
+                    .endpoint_vol
+                    .UnregisterControlChangeNotify(&self.vol_cb);
+            }
         }
     }
 
@@ -344,6 +369,7 @@ impl ActiveEndpoint {
         for lim in &mut self.channel_limiters {
             lim.reset();
         }
+        self.clear_restore_state();
     }
 
     fn restore_volumes(&mut self, app_guid: &GUID) {
@@ -379,6 +405,27 @@ impl ActiveEndpoint {
         self.master_limiter.reset();
         for lim in &mut self.channel_limiters {
             lim.reset();
+        }
+        self.clear_restore_state();
+    }
+
+    fn mark_restore_state(&mut self, mode: LimiterMode) {
+        if !self.restore_state_dirty {
+            RestoreState {
+                device_id: self.id.clone(),
+                mode,
+                base_master_db: self.base_master_db,
+                base_channel_dbs: self.base_channel_dbs.clone(),
+            }
+            .save();
+            self.restore_state_dirty = true;
+        }
+    }
+
+    fn clear_restore_state(&mut self) {
+        if self.restore_state_dirty {
+            RestoreState::clear();
+            self.restore_state_dirty = false;
         }
     }
 
@@ -418,7 +465,10 @@ impl ActiveEndpoint {
                 let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
                     continue;
                 };
-                if ctrl2.IsSystemSoundsSession().is_ok() {
+                // IsSystemSoundsSession() returns S_OK (0) for system sounds and
+                // S_FALSE (1) for normal apps. Both have HRESULT::is_ok() == true,
+                // so we MUST compare explicitly against S_OK!
+                if is_system_sounds_hr(ctrl2.IsSystemSoundsSession()) {
                     continue;
                 }
                 let Ok(pid) = ctrl2.GetProcessId() else {
@@ -590,6 +640,9 @@ fn open_endpoint(
         let mut ep = ActiveEndpoint {
             id,
             name,
+            app_guid,
+            callbacks_released: false,
+            restore_state_dirty: false,
             endpoint_vol,
             meter,
             session_mgr,
@@ -614,10 +667,76 @@ fn open_endpoint(
     }
 }
 
-const TICK_MS: i64 = 4; // 250 Hz high-resolution audio limiter tick (~4x faster than original 15.6ms)
+/// Active reactive polling period (~200 Hz, tracks Windows ~10ms audio engine updates with low jitter).
+const ACTIVE_TICK_MS: i64 = 5;
+/// Low-power standby polling period (20 Hz) after continuous silence while UI is hidden.
+const SILENT_TICK_MS: i64 = 50;
+/// Duration of silence before stepping down from active polling to low-power standby.
+const SILENCE_STANDBY_DELAY: Duration = Duration::from_secs(2);
+
+#[inline]
+fn is_system_sounds_hr(hr: HRESULT) -> bool {
+    hr == S_OK
+}
 
 fn window_ms_to_samples(window_ms: u32) -> usize {
-    ((window_ms as usize) / (TICK_MS as usize)).max(1)
+    ((window_ms as usize) / (ACTIVE_TICK_MS as usize)).max(1)
+}
+
+/// Recovers endpoint volume if a previous run terminated abnormally (e.g. Task Manager kill
+/// or power loss) while actively attenuating Master or Per-Channel volume.
+/// Only raises volume back toward the saved baseline when current volume is still lower and
+/// the endpoint is not muted, so manual user adjustments above baseline or explicit mutes are respected.
+fn recover_previous_volume_if_needed(enumerator: &IMMDeviceEnumerator, app_guid: &GUID) {
+    let Some(pending) = RestoreState::load() else {
+        return;
+    };
+    // Clear immediately so a disconnected/stale device never loops recovery on future starts
+    RestoreState::clear();
+
+    let wide_id = crate::config::to_wide(&pending.device_id);
+    unsafe {
+        let Ok(device) = enumerator.GetDevice(PCWSTR(wide_id.as_ptr())) else {
+            return;
+        };
+        let Ok(ep_vol) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else {
+            return;
+        };
+        if ep_vol.GetMute().map(|m| m.as_bool()).unwrap_or(false) {
+            return;
+        }
+        let mut min_db = -65.25f32;
+        let mut max_db = 0.0f32;
+        let mut inc_db = 0.0f32;
+        let _ = ep_vol.GetVolumeRange(&mut min_db, &mut max_db, &mut inc_db);
+        if max_db <= min_db {
+            min_db = -65.25;
+            max_db = 0.0;
+        }
+
+        match pending.mode {
+            LimiterMode::Master => {
+                let target = pending.base_master_db.clamp(min_db, max_db);
+                if let Ok(cur) = ep_vol.GetMasterVolumeLevel() {
+                    if cur < target - 0.1 {
+                        let _ = ep_vol.SetMasterVolumeLevel(target, app_guid);
+                    }
+                }
+            }
+            LimiterMode::PerChannel => {
+                let ch_count = ep_vol.GetChannelCount().unwrap_or(0) as usize;
+                for (ch, &saved_db) in pending.base_channel_dbs.iter().take(ch_count).enumerate() {
+                    let target = saved_db.clamp(min_db, max_db);
+                    if let Ok(cur) = ep_vol.GetChannelVolumeLevel(ch as u32) {
+                        if cur < target - 0.1 {
+                            let _ = ep_vol.SetChannelVolumeLevel(ch as u32, target, app_guid);
+                        }
+                    }
+                }
+            }
+            LimiterMode::PerApp => {}
+        }
+    }
 }
 
 fn run_audio_thread(
@@ -639,6 +758,12 @@ fn run_audio_thread(
     let enumerator: Option<IMMDeviceEnumerator> =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
 
+    // Option B recovery: if a previous instance died mid-attenuation, restore the saved
+    // baseline volume BEFORE open_endpoint() captures fresh baselines.
+    if let Some(ref e) = enumerator {
+        recover_previous_volume_if_needed(e, &app_guid);
+    }
+
     let dev_notify: Option<IMMNotificationClient> = enumerator.as_ref().map(|e| {
         let client: IMMNotificationClient = DeviceNotifyClient {
             tx: int_tx.clone(),
@@ -651,8 +776,8 @@ fn run_audio_thread(
         client
     });
 
-    // High-resolution waitable timer (Windows 10 1803+)
-    let timer = unsafe {
+    // High-resolution waitable timer (Windows 10 1803+), with graceful fallback if unavailable
+    let timer: Option<HANDLE> = unsafe {
         CreateWaitableTimerExW(
             None,
             None,
@@ -660,7 +785,7 @@ fn run_audio_thread(
             TIMER_ALL_ACCESS.0,
         )
         .or_else(|_| CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0))
-        .unwrap()
+        .ok()
     };
 
     let mut enabled = config.auto_enable;
@@ -692,6 +817,7 @@ fn run_audio_thread(
     let mut last_tick = Instant::now();
     let mut last_snap_push = Instant::now();
     let mut prev_limiting = false;
+    let mut silent_since: Option<Instant> = None;
 
     let notify_ui = |hwnd: HWND| {
         if !hwnd.0.is_null() {
@@ -885,6 +1011,7 @@ fn run_audio_thread(
                             for lim in &mut ep.channel_limiters {
                                 lim.current_gr_db = 0.0;
                             }
+                            ep.clear_restore_state();
                         }
                     }
                 }
@@ -898,7 +1025,7 @@ fn run_audio_thread(
             }
         }
         if need_reopen {
-            if let Some(old) = endpoint.take() {
+            if let Some(mut old) = endpoint.take() {
                 old.release_callbacks();
             }
             endpoint = enumerator.as_ref().and_then(|e| {
@@ -928,6 +1055,7 @@ fn run_audio_thread(
 
         // 3. Idle power-saving: when disabled AND UI is hidden, sleep with 0 CPU wakeups!
         if !enabled && !ui_visible {
+            silent_since = None;
             let handles = [wake_event.0];
             unsafe {
                 let _ = WaitForMultipleObjects(&handles, false, u32::MAX);
@@ -941,13 +1069,14 @@ fn run_audio_thread(
         let dt_sec = now
             .duration_since(last_tick)
             .as_secs_f32()
-            .clamp(0.001, 0.05);
+            .clamp(0.001, 0.1);
         last_tick = now;
 
         let mut active_gr_db = 0.0f32;
         let mut master_meter_pos = 0.0f32;
         let mut master_hold_pos = 0.0f32;
         let mut ch_len = 0usize;
+        let mut has_audio_activity = false;
 
         if let Some(ep) = endpoint.as_mut() {
             let threshold_db = percent_to_db(config.threshold_percent, ep.min_db, ep.max_db);
@@ -966,6 +1095,13 @@ fn run_audio_thread(
                     *p = master_peak;
                 }
             }
+            if master_peak > limiter::MIN_PEAK_LINEAR
+                || peak_scratch[..ch_len]
+                    .iter()
+                    .any(|&p| p > limiter::MIN_PEAK_LINEAR)
+            {
+                has_audio_activity = true;
+            }
 
             if enabled && !ep.muted {
                 match config.mode {
@@ -981,12 +1117,20 @@ fn run_audio_thread(
                         active_gr_db = gr;
                         let target_db = (ep.base_master_db - gr).clamp(ep.min_db, ep.base_master_db);
                         if (target_db - ep.last_set_master_db).abs() > 0.05 {
+                            if target_db < ep.base_master_db - 0.1 {
+                                ep.mark_restore_state(LimiterMode::Master);
+                            }
                             unsafe {
                                 let _ = ep
                                     .endpoint_vol
                                     .SetMasterVolumeLevel(target_db, &app_guid);
                             }
                             ep.last_set_master_db = target_db;
+                        }
+                        if active_gr_db <= 0.01
+                            && (ep.last_set_master_db - ep.base_master_db).abs() <= 0.1
+                        {
+                            ep.clear_restore_state();
                         }
                     }
                     LimiterMode::PerChannel => {
@@ -1022,6 +1166,9 @@ fn run_audio_thread(
                             let target_db = (ep.base_channel_dbs[ch] - applied_gr)
                                 .clamp(ep.min_db, ep.base_channel_dbs[ch]);
                             if (target_db - ep.last_set_channel_dbs[ch]).abs() > 0.05 {
+                                if target_db < ep.base_channel_dbs[ch] - 0.1 {
+                                    ep.mark_restore_state(LimiterMode::PerChannel);
+                                }
                                 unsafe {
                                     let _ = ep.endpoint_vol.SetChannelVolumeLevel(
                                         ch as u32,
@@ -1031,6 +1178,14 @@ fn run_audio_thread(
                                 }
                                 ep.last_set_channel_dbs[ch] = target_db;
                             }
+                        }
+                        if active_gr_db <= 0.01
+                            && (0..ch_len).all(|ch| {
+                                (ep.last_set_channel_dbs[ch] - ep.base_channel_dbs[ch]).abs()
+                                    <= 0.1
+                            })
+                        {
+                            ep.clear_restore_state();
                         }
                     }
                     LimiterMode::PerApp => {
@@ -1048,6 +1203,9 @@ fn run_audio_thread(
                             }
                             let peak = unsafe { sess.meter.GetPeakValue().unwrap_or(0.0).clamp(0.0, 1.0) };
                             sess.last_peak = peak;
+                            if peak > limiter::MIN_PEAK_LINEAR {
+                                has_audio_activity = true;
+                            }
 
                             if excluded {
                                 if (sess.last_set_vol - sess.base_vol).abs() > 0.005 {
@@ -1160,13 +1318,32 @@ fn run_audio_thread(
             }
         }
 
-        // 5. High-resolution wait for next 4ms tick (interruptible immediately by wake_event)
-        let due: i64 = -(TICK_MS * 10_000); // relative time in 100ns units
-        unsafe {
-            let _ = SetWaitableTimer(timer, &due, 0, None, None, false);
-            let handles = [wake_event.0, timer];
-            let res = WaitForMultipleObjects(&handles, false, 100);
-            let _ = res == WAIT_OBJECT_0;
+        // 5. Adaptive wait: 5ms (200Hz) when audio/limiting/UI is active,
+        //    stepping down to 50ms (20Hz) after 2s of silence when UI is hidden.
+        let tick_ms = if ui_visible || has_audio_activity || active_gr_db > 0.01 {
+            silent_since = None;
+            ACTIVE_TICK_MS
+        } else {
+            let since = *silent_since.get_or_insert(now);
+            if now.duration_since(since) >= SILENCE_STANDBY_DELAY {
+                SILENT_TICK_MS
+            } else {
+                ACTIVE_TICK_MS
+            }
+        };
+
+        if let Some(t) = timer {
+            let due: i64 = -(tick_ms * 10_000); // relative time in 100ns units
+            unsafe {
+                let _ = SetWaitableTimer(t, &due, 0, None, None, false);
+                let handles = [wake_event.0, t];
+                let res = WaitForMultipleObjects(&handles, false, (tick_ms as u32) + 50);
+                let _ = res == WAIT_OBJECT_0;
+            }
+        } else {
+            unsafe {
+                let _ = WaitForSingleObject(wake_event.0, tick_ms as u32);
+            }
         }
     }
 
@@ -1181,7 +1358,9 @@ fn run_audio_thread(
         }
     }
     unsafe {
-        let _ = CloseHandle(timer);
+        if let Some(t) = timer {
+            let _ = CloseHandle(t);
+        }
         CoUninitialize();
     }
 }
@@ -1249,5 +1428,21 @@ fn push_snapshot(
         snap.channel_peaks.clear();
         snap.channel_holds.clear();
         snap.sessions.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{E_FAIL, S_FALSE};
+
+    #[test]
+    fn test_system_sounds_hresult_check() {
+        // S_OK (0) means system sounds session -> skip
+        assert!(is_system_sounds_hr(S_OK));
+        // S_FALSE (1) means normal application session -> MUST NOT skip!
+        assert!(!is_system_sounds_hr(S_FALSE));
+        // Error HRESULT -> do not treat as system sounds
+        assert!(!is_system_sounds_hr(E_FAIL));
     }
 }
